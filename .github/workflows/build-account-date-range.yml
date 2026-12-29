@@ -1,0 +1,75 @@
+name: Build Firefly III with account date selector
+
+"on":
+  push:
+    branches: ["fix/v6.7.25-account-date-range"]
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    if: github.repository == 'FuckThisAlias/firefly-iii'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BASE: fireflyiii/core:version-6.7.25
+      IMAGE: ghcr.io/fuckthisalias/firefly-iii
+      TAG: version-6.7.25-account-date-range
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build and check Linux AMD64 image
+        shell: bash
+        run: |
+          set -euo pipefail
+          controller=app/Http/Controllers/Account/ShowController.php
+          view=resources/views/accounts/show.blade.php
+          grep -Fq "session('start')" "$controller"
+          grep -Fq "session('end')" "$controller"
+          grep -Fq 'js/pages/generic.js' "$view"
+          docker pull --platform linux/amd64 "$BASE"
+          pinned=$(docker image inspect --format '{{index .RepoDigests 0}}' "$BASE")
+          printf 'Base image: `%s`\n' "$pinned" >> "$GITHUB_STEP_SUMMARY"
+          context=$(mktemp -d)
+          install -m 0644 "$controller" "$context/ShowController.php"
+          install -m 0644 "$view" "$context/show.blade.php"
+          docker build --platform linux/amd64 --build-arg BASE="$pinned" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            -t "$IMAGE:sha-$GITHUB_SHA" -t "$IMAGE:$TAG" -f - "$context" <<'DOCKERFILE'
+          ARG BASE
+          FROM ${BASE}
+          COPY ShowController.php /var/www/html/app/Http/Controllers/Account/ShowController.php
+          COPY show.blade.php /var/www/html/resources/views/accounts/show.blade.php
+          DOCKERFILE
+          for file in "$controller" "$view"; do
+            docker run --rm --entrypoint /bin/cat "$IMAGE:$TAG" "/var/www/html/$file" | cmp "$file" -
+          done
+          docker run --rm --entrypoint php "$IMAGE:$TAG" -l "/var/www/html/$controller"
+          docker run --rm --entrypoint php "$IMAGE:$TAG" -r '
+            $root = "/var/www/html/public/build/";
+            $manifest = json_decode(file_get_contents($root."manifest.json"), true, 512, JSON_THROW_ON_ERROR);
+            $bundle = $manifest["js/pages/generic.js"]["file"] ?? "";
+            if (!$bundle || !is_file($root.$bundle)) {
+                fwrite(STDERR, "Date-enabled JS bundle missing\n");
+                exit(1);
+            }
+          '
+
+      - name: Publish verified image to GHCR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:sha-$GITHUB_SHA"
+          docker push "$IMAGE:$TAG"
+          docker buildx imagetools inspect "$IMAGE:$TAG" > "$RUNNER_TEMP/published.txt"
+          digest=$(awk '$1 == "Digest:" {print $2; exit}' "$RUNNER_TEMP/published.txt")
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '\n### Compose image\n\n```yaml\nimage: %s:%s@%s\n```\n' "$IMAGE" "$TAG" "$digest" >> "$GITHUB_STEP_SUMMARY"
